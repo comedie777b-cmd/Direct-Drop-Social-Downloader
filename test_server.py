@@ -1,4 +1,7 @@
 import http.client
+import contextlib
+import io
+import os
 import json
 import subprocess
 import sys
@@ -141,6 +144,62 @@ class ValidationTests(unittest.TestCase):
             with mock.patch('server.run_downloader', side_effect=subprocess.TimeoutExpired('yt-dlp',1)):
                 with self.assertRaises(server.DownloadError): server.produce('x','mp4','best',d)
 
+class DiagnosticCooldownTests(unittest.TestCase):
+    def setUp(self):
+        with server.COOLDOWN_LOCK:
+            server.COOLDOWNS.clear()
+    def tearDown(self):
+        with server.COOLDOWN_LOCK:
+            server.COOLDOWNS.clear()
+
+    def test_explicit_statuses_and_generic_warnings(self):
+        for text in ('HTTP Error 429: Too Many Requests', 'HTTP status 429',
+                     'HTTP status code: 429', 'response 429', 'response status code: 429',
+                     'ERROR: [youtube] Too Many Requests'):
+            with self.subTest(text=text):
+                self.assertEqual(server.classify_diagnostic(text)[0], 'rate_limit')
+        for text in ('WARNING: rate limit settings may apply',
+                     'WARNING: too many requests may be possible',
+                     'ERROR: requested format not available; WARNING: rate limit',
+                     '429 views', 'ERROR: error code 4290', 'rate limit'):
+            with self.subTest(text=text):
+                self.assertNotEqual(server.classify_diagnostic(text)[0], 'rate_limit')
+        self.assertEqual(server.classify_diagnostic('WARNING: rate limit\nERROR: Requested format is not available')[0], 'format_unavailable')
+
+    def test_logging_opt_in_fixed_labels_only(self):
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stderr(output):
+            server.log_diagnostic('rate_limit')
+        self.assertEqual(output.getvalue(), '')
+        with mock.patch.dict(os.environ, {'DIAGNOSTICS':'1'}, clear=True), contextlib.redirect_stderr(output):
+            server.log_diagnostic('rate_limit')
+            server.log_diagnostic('https://private.example/id /tmp/secret')
+        self.assertEqual(output.getvalue(), 'rate_limit\nunknown\n')
+
+    def test_cooldown_monotonic_and_platform_isolation(self):
+        with mock.patch('server.time.monotonic', return_value=100.0):
+            self.assertEqual(server.start_cooldown('youtube'), 300)
+            self.assertEqual(server.cooldown_remaining('youtube'), 300)
+            self.assertEqual(server.cooldown_remaining('tiktok'), 0)
+        with mock.patch('server.time.monotonic', return_value=399.1):
+            self.assertEqual(server.cooldown_remaining('youtube'), 1)
+        with mock.patch('server.time.monotonic', return_value=400.0):
+            self.assertEqual(server.cooldown_remaining('youtube'), 0)
+            self.assertNotIn('youtube', server.COOLDOWNS)
+
+    def test_concurrent_cooldown_updates(self):
+        barrier = threading.Barrier(20)
+        results = []
+        def worker():
+            barrier.wait()
+            results.append(server.start_cooldown('youtube'))
+        threads = [threading.Thread(target=worker) for _ in range(20)]
+        with mock.patch('server.time.monotonic', return_value=100):
+            for thread in threads: thread.start()
+            for thread in threads: thread.join(2)
+        self.assertEqual(results, [300] * 20)
+        self.assertEqual(server.COOLDOWNS, {'youtube':400})
+
 class APITests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -149,6 +208,12 @@ class APITests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.httpd.shutdown(); cls.httpd.server_close(); cls.thread.join()
+    def setUp(self):
+        with server.COOLDOWN_LOCK:
+            server.COOLDOWNS.clear()
+    def tearDown(self):
+        with server.COOLDOWN_LOCK:
+            server.COOLDOWNS.clear()
     def request(self, method, path, body=None):
         c=http.client.HTTPConnection('127.0.0.1',self.httpd.server_port,timeout=5)
         c.request(method,path,body=body,headers={'Content-Type':'application/json'})
@@ -191,5 +256,51 @@ class APITests(unittest.TestCase):
         with mock.patch('server.SLOTS') as slots:
             slots.acquire.return_value=False
             self.assertEqual(self.request('POST','/api/download',json.dumps({'url':f'https://youtu.be/{ID}','format':'mp4'}))[0],503)
+
+    def test_rate_limit_cooldown_and_isolation_no_leak(self):
+        output = io.StringIO()
+        body = json.dumps({'url':f'https://youtu.be/{ID}', 'format':'mp4'})
+        other = json.dumps({'url':'https://instagram.com/p/ABC/', 'format':'mp4'})
+        with mock.patch.dict(os.environ, {'DIAGNOSTICS':'1'}, clear=True), contextlib.redirect_stderr(output), \
+             mock.patch('server.run_downloader', return_value=(1, 'ERROR: HTTP Error 429: https://secret.example/ID /tmp/private')) as run:
+            status, headers, response = self.request('POST', '/api/download', body)
+            self.assertEqual(status, 429)
+            self.assertTrue(1 <= int(headers['Retry-After']) <= 300)
+            self.assertNotIn(b'secret', response)
+            status, headers, response = self.request('POST', '/api/download', body)
+            self.assertEqual(status, 429)
+            self.assertEqual(run.call_count, 1)
+            self.assertTrue(1 <= int(headers['Retry-After']) <= 300)
+            self.request('POST', '/api/download', other)
+            self.assertEqual(run.call_count, 2)
+        self.assertEqual(output.getvalue().splitlines(), ['rate_limit'] * 3)
+
+    def test_warning_does_not_trigger_cooldown_or_leak(self):
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {'DIAGNOSTICS':'1'}, clear=True), contextlib.redirect_stderr(output), \
+             mock.patch('server.run_downloader', return_value=(1, 'WARNING rate limit https://secret/id /tmp/secret\nERROR: Requested format is not available')) as run:
+            body = json.dumps({'url':f'https://youtu.be/{ID}', 'format':'mp4'})
+            for _ in range(2):
+                status, headers, response = self.request('POST', '/api/download', body)
+                self.assertEqual(status, 502)
+                self.assertNotIn('Retry-After', headers)
+                self.assertNotIn(b'secret', response)
+            self.assertEqual(run.call_count, 2)
+        self.assertEqual(output.getvalue().splitlines(), ['format_unavailable'] * 2)
+
+    def test_parallel_requests_during_cooldown_never_call_downloader(self):
+        server.start_cooldown('youtube')
+        barrier = threading.Barrier(10)
+        results = []
+        def worker():
+            barrier.wait()
+            body = json.dumps({'url':f'https://youtu.be/{ID}', 'format':'mp4'})
+            results.append(self.request('POST', '/api/download', body)[0])
+        threads = [threading.Thread(target=worker) for _ in range(10)]
+        with mock.patch('server.run_downloader') as run:
+            for thread in threads: thread.start()
+            for thread in threads: thread.join(7)
+            run.assert_not_called()
+        self.assertEqual(sorted(results), [429] * 10)
 
 if __name__ == '__main__': unittest.main()
