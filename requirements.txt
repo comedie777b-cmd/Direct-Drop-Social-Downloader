@@ -1,1 +1,2 @@
-yt-dlp[default]>=2025.12.8
+# Runtime dependency; update when YouTube changes. ffmpeg must be installed separately.
+yt-dlp>=2025.1.15

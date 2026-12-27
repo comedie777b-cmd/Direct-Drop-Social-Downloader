@@ -1,0 +1,143 @@
+import http.client
+import json
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+import server
+
+ID = 'abcDEF012_-'
+
+class ValidationTests(unittest.TestCase):
+    def test_valid_urls_canonicalized(self):
+        for url in [f'https://youtube.com/watch?v={ID}&list=PL123', f'https://youtu.be/{ID}?t=12',
+                    f'https://m.youtube.com/shorts/{ID}', f'https://www.youtube.com/live/{ID}',
+                    f'https://youtube.com/embed/{ID}']:
+            with self.subTest(url=url):
+                self.assertEqual(server.canonical_url(url), f'https://www.youtube.com/watch?v={ID}')
+    def test_invalid_urls(self):
+        for url in ['https://youtube.com/playlist?list=123', 'https://youtube.com.evil.com/watch?v='+ID,
+                    'https://youtube.com@evil.com/watch?v='+ID, 'https://user:pass@youtube.com/watch?v='+ID,
+                    'https://youtube.com:443/watch?v='+ID, 'file://youtube.com/watch?v='+ID,
+                    'https://youtube.com/watch?v=bad', 'https://youtube.com/watch?v='+ID+'&v='+ID,
+                    'https://youtu.be/'+ID+'/more', 'https://youtube.com/watch?v='+ID+'%0a', None]:
+            with self.subTest(url=url), self.assertRaises(server.ClientError): server.canonical_url(url)
+    def test_other_platform_urls_canonicalized(self):
+        cases = {
+            'http://www.tiktok.com/@some.user/video/123456789?lang=en#t': 'https://www.tiktok.com/@some.user/video/123456789',
+            'https://m.tiktok.com/@a_b/video/123': 'https://www.tiktok.com/@a_b/video/123',
+            'https://vm.tiktok.com/Zabc123/?foo=bar': 'https://vm.tiktok.com/Zabc123/',
+            'https://vt.tiktok.com/Zabc123': 'https://vt.tiktok.com/Zabc123/',
+            'https://instagram.com/p/Ab_c-12/?igsh=x': 'https://www.instagram.com/p/Ab_c-12/',
+            'https://www.instagram.com/reel/Ab123': 'https://www.instagram.com/reel/Ab123/',
+            'https://m.instagram.com/reels/Ab123/': 'https://www.instagram.com/reels/Ab123/',
+            'https://instagram.com/tv/Ab123/?x=y': 'https://www.instagram.com/tv/Ab123/',
+            'https://m.facebook.com/watch/?v=123456&ref=share': 'https://www.facebook.com/watch/?v=123456',
+            'https://facebook.com/watch?v=123': 'https://www.facebook.com/watch/?v=123',
+            'https://www.facebook.com/reel/123/?mibextid=x': 'https://www.facebook.com/reel/123/',
+            'https://www.facebook.com/share/v/Abc123/?foo=bar': 'https://www.facebook.com/share/v/Abc123/',
+            'https://www.facebook.com/some.user/videos/123/?foo=bar': 'https://www.facebook.com/some.user/videos/123/',
+            'https://fb.watch/Abc123/?x=1': 'https://fb.watch/Abc123/',
+        }
+        for url, expected in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(server.canonical_url(url), expected)
+    def test_other_platform_invalid_urls(self):
+        for url in [
+            'https://tiktok.com.evil.test/@u/video/123', 'https://tiktok.com@evil.test/@u/video/123',
+            'https://evil.test@tiktok.com/@u/video/123', 'https://tiktok.com:443/@u/video/123',
+            'https://tiktok.com/@u/video/not-a-number', 'https://tiktok.com/@u',
+            'https://tiktok.com/@u/video/123/extra', 'https://vm.tiktok.com/',
+            'https://vm.tiktok.com/abc/extra', 'https://vt.tiktok.com.evil.test/abc',
+            'https://instagram.com.evil.test/reel/abc', 'https://user@instagram.com/p/abc',
+            'https://instagram.com:443/p/abc', 'https://instagram.com/stories/user/123',
+            'https://instagram.com/p/abc/extra', 'https://instagram.com/p/%2e%2e',
+            'https://facebook.com.evil.test/watch?v=123', 'https://user@facebook.com/reel/123',
+            'https://facebook.com:443/reel/123', 'https://facebook.com/watch?v=123&v=456',
+            'https://facebook.com/watch?v=abc', 'https://facebook.com/watch',
+            'https://facebook.com/reel/abc', 'https://facebook.com/share/v/',
+            'https://facebook.com/user/videos/123/extra', 'https://fb.watch.evil.test/abc',
+            'https://fb.watch/abc/extra', 'https://fb.watch:443/abc',
+            'https://facebook.com/reel/123//', 'https://tiktok.com\\@evil.test/@u/video/123',
+        ]:
+            with self.subTest(url=url), self.assertRaises(server.ClientError):
+                server.canonical_url(url)
+    def test_platforms_through_api_payload(self):
+        for url in ['https://vm.tiktok.com/ABC/', 'https://instagram.com/reel/ABC/',
+                    'https://facebook.com/watch/?v=123', 'https://fb.watch/ABC/']:
+            for fmt in ('mp4', 'mp3'):
+                with self.subTest(url=url, fmt=fmt):
+                    canonical, actual_fmt, quality = server.validate_payload({'url': url, 'format': fmt, 'quality': '720'})
+                    self.assertEqual((actual_fmt, quality), (fmt, '720'))
+                    self.assertTrue(canonical.startswith('https://'))
+                    self.assertEqual(server.command(canonical, fmt, quality, '/tmp/d')[-2:], ['--', canonical])
+    def test_payload_and_title(self):
+        self.assertEqual(server.validate_payload({'url':f'https://youtu.be/{ID}','format':'mp3'})[2], 'best')
+        for val in ([], 480, None, '4k'):
+            with self.assertRaises(server.ClientError): server.validate_payload({'url':f'https://youtu.be/{ID}','format':'mp4','quality':val})
+        self.assertNotIn('/', server.safe_title('../bad / name\r\n'))
+    def test_command_safe_and_bounded(self):
+        args = server.command('https://www.youtube.com/watch?v='+ID, 'mp4', 'best', '/tmp/d')
+        self.assertIn('--no-playlist', args)
+        self.assertIn('--ignore-config', args)
+        self.assertIn('--max-filesize', args)
+        self.assertIn('height<=1080', args[args.index('-f')+1])
+        self.assertEqual(args[-2], '--')
+    def test_produce_checks_output_and_timeout(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch('server.subprocess.run', return_value=subprocess.CompletedProcess([], 0)):
+                with self.assertRaises(server.DownloadError): server.produce('x','mp4','best',d)
+                p=Path(d)/'My title.mp4'; p.write_bytes(b'ok')
+                self.assertEqual(server.produce('x','mp4','best',d), p)
+                with mock.patch('server.MAX_BYTES', 1):
+                    with self.assertRaises(server.DownloadError): server.produce('x','mp4','best',d)
+            with mock.patch('server.subprocess.run', side_effect=subprocess.TimeoutExpired('yt-dlp',1)):
+                with self.assertRaises(server.DownloadError): server.produce('x','mp4','best',d)
+
+class APITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.httpd=server.ThreadingHTTPServer(('127.0.0.1',0),server.Handler)
+        cls.thread=threading.Thread(target=cls.httpd.serve_forever,daemon=True); cls.thread.start()
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown(); cls.httpd.server_close(); cls.thread.join()
+    def request(self, method, path, body=None):
+        c=http.client.HTTPConnection('127.0.0.1',self.httpd.server_port,timeout=5)
+        c.request(method,path,body=body,headers={'Content-Type':'application/json'})
+        r=c.getresponse(); result=(r.status,dict(r.getheaders()),r.read()); c.close(); return result
+    def test_routes_and_bad_request(self):
+        self.assertEqual(self.request('GET','/unknown')[0],404)
+        self.assertEqual(self.request('POST','/unknown','{}')[0],404)
+        self.assertEqual(self.request('POST','/api/download','bad')[0],400)
+    def test_success_and_cleanup(self):
+        seen=[]
+        def produce(url,fmt,quality,d):
+            seen.append(Path(d)); p=Path(d)/'A good title.mp4'; p.write_bytes(b'content'); return p
+        with mock.patch('server.produce',side_effect=produce):
+            status, headers, data=self.request('POST','/api/download',json.dumps({'url':f'https://youtu.be/{ID}','format':'mp4'}))
+        self.assertEqual(status,200); self.assertEqual(data,b'content')
+        self.assertIn('A good title.mp4',headers['Content-Disposition'])
+        deadline = time.monotonic() + 2
+        while seen[0].exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(seen[0].exists())
+    def test_failure_cleans_up(self):
+        seen=[]
+        def fail(url,fmt,quality,d):
+            seen.append(Path(d)); (Path(d)/'partial').write_bytes(b'x'); raise server.DownloadError('failed')
+        with mock.patch('server.produce',side_effect=fail):
+            self.assertEqual(self.request('POST','/api/download',json.dumps({'url':f'https://youtu.be/{ID}','format':'mp4'}))[0],502)
+        deadline = time.monotonic() + 2
+        while seen[0].exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(seen[0].exists())
+    def test_busy(self):
+        with mock.patch('server.SLOTS') as slots:
+            slots.acquire.return_value=False
+            self.assertEqual(self.request('POST','/api/download',json.dumps({'url':f'https://youtu.be/{ID}','format':'mp4'}))[0],503)
+
+if __name__ == '__main__': unittest.main()
