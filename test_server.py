@@ -1,6 +1,7 @@
 import http.client
 import json
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -86,15 +87,58 @@ class ValidationTests(unittest.TestCase):
         self.assertIn('--max-filesize', args)
         self.assertIn('height<=1080', args[args.index('-f')+1])
         self.assertEqual(args[-2], '--')
+    def test_runtime_detection(self):
+        with mock.patch('server.shutil.which', side_effect=lambda name: '/usr/bin/node' if name == 'node' else None):
+            args = server.command('x', 'mp4', 'best', '/tmp/d')
+            self.assertEqual(args[args.index('--js-runtimes') + 1], 'node')
+        with mock.patch('server.shutil.which', return_value=None):
+            self.assertNotIn('--js-runtimes', server.command('x', 'mp4', 'best', '/tmp/d'))
+
+    def test_portrait_fallback_selector(self):
+        for quality in ('480', '720', '1080', 'best'):
+            args = server.command('x', 'mp4', quality, '/tmp/d')
+            selector = args[args.index('-f') + 1]
+            cap = '1080' if quality == 'best' else quality
+            self.assertIn('[width<=' + cap + ']', selector)
+            self.assertLess(selector.index('[height<=' + cap + ']'), selector.index('[width<=' + cap + ']'))
+            self.assertNotIn('/bestvideo+', selector)
+            self.assertNotIn('/best/', selector)
+            # 1080x1920 portrait fails height<=1080 but passes the later width fallback.
+            if cap == '1080':
+                self.assertFalse(1920 <= int(cap))
+                self.assertTrue(1080 <= int(cap))
+
+    def test_diagnostics_are_actionable_and_sanitized(self):
+        cases = [
+            ('No supported JavaScript runtime could be found', 'runtime'),
+            ('yt-dlp-ejs component missing', 'challenge'),
+            ('Requested format is not available', 'quality'),
+            ('Sign in to confirm you’re not a bot', 'sign-in'),
+            ('HTTP Error 429: Too Many Requests', 'rate limit'),
+            ('This video is not available in your country', 'region'),
+            ('unknown failure', 'Download failed'),
+        ]
+        for diagnostic, expected in cases:
+            with self.subTest(diagnostic=diagnostic):
+                message = server.diagnostic_message(diagnostic + ' https://private.example/secret /tmp/private-path')
+                self.assertIn(expected.lower(), message.lower())
+                self.assertNotIn('private-path', message)
+                self.assertNotIn('https://', message)
+
+    def test_bounded_stderr_capture(self):
+        code, stderr = server.run_downloader([sys.executable, '-c', 'import sys; sys.stderr.write("x" * 100000)'])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(stderr), server.STDERR_LIMIT)
+
     def test_produce_checks_output_and_timeout(self):
         with tempfile.TemporaryDirectory() as d:
-            with mock.patch('server.subprocess.run', return_value=subprocess.CompletedProcess([], 0)):
+            with mock.patch('server.run_downloader', return_value=(0, '')):
                 with self.assertRaises(server.DownloadError): server.produce('x','mp4','best',d)
                 p=Path(d)/'My title.mp4'; p.write_bytes(b'ok')
                 self.assertEqual(server.produce('x','mp4','best',d), p)
                 with mock.patch('server.MAX_BYTES', 1):
                     with self.assertRaises(server.DownloadError): server.produce('x','mp4','best',d)
-            with mock.patch('server.subprocess.run', side_effect=subprocess.TimeoutExpired('yt-dlp',1)):
+            with mock.patch('server.run_downloader', side_effect=subprocess.TimeoutExpired('yt-dlp',1)):
                 with self.assertRaises(server.DownloadError): server.produce('x','mp4','best',d)
 
 class APITests(unittest.TestCase):
@@ -135,6 +179,14 @@ class APITests(unittest.TestCase):
         while seen[0].exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertFalse(seen[0].exists())
+    def test_shorts_api_reports_sanitized_diagnostic(self):
+        with mock.patch('server.run_downloader', return_value=(1, 'ERROR https://secret.example /tmp/secret: Requested format is not available')):
+            status, _, body = self.request('POST', '/api/download', json.dumps({'url': f'https://youtube.com/shorts/{ID}', 'format': 'mp4', 'quality': '1080'}))
+        self.assertEqual(status, 502)
+        message = json.loads(body)['error']
+        self.assertIn('quality', message)
+        self.assertNotIn('secret', message)
+
     def test_busy(self):
         with mock.patch('server.SLOTS') as slots:
             slots.acquire.return_value=False

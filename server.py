@@ -2,10 +2,12 @@
 import json
 import os
 import re
+import selectors
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -115,32 +117,87 @@ def safe_title(title):
 def command(url, fmt, quality, directory):
     executable = shutil.which('yt-dlp')
     base = [executable] if executable else [sys.executable, '-m', 'yt_dlp']
-    # A hard 1080p cap also applies to "best". Exclude unknown size where yt-dlp can estimate it.
+    # Cap the short side at 1080 for best, with the existing landscape paths preferred.
     cap = '1080' if quality == 'best' else quality
     selector = ('bestvideo[height<=' + cap + '][ext=mp4]+bestaudio[ext=m4a]/'
                 'best[height<=' + cap + '][ext=mp4]/bestvideo[height<=' + cap + ']+bestaudio/'
-                'best[height<=' + cap + ']') if fmt == 'mp4' else 'bestaudio/best'
-    args = base + ['--ignore-config', '--no-playlist', '--no-cache-dir', '--no-progress', '--no-warnings',
+                'best[height<=' + cap + ']/'
+                'bestvideo[width<=' + cap + '][ext=mp4]+bestaudio[ext=m4a]/'
+                'best[width<=' + cap + '][ext=mp4]/bestvideo[width<=' + cap + ']+bestaudio/'
+                'best[width<=' + cap + ']') if fmt == 'mp4' else 'bestaudio/best'
+    args = base + ['--ignore-config', '--no-playlist', '--no-cache-dir', '--no-progress',
                    '--no-write-info-json', '--no-write-thumbnail', '--no-write-subs', '--no-write-auto-subs',
                    '--max-filesize', str(MAX_BYTES), '--socket-timeout', '20', '--retries', '1',
                    '-f', selector, '-o', str(Path(directory) / '%(title).100B [%(id)s].%(ext)s')]
+    if shutil.which('node'):
+        args += ['--js-runtimes', 'node']
     if fmt == 'mp4':
         args += ['--merge-output-format', 'mp4', '--recode-video', 'mp4']
     else:
         args += ['-x', '--audio-format', 'mp3', '--audio-quality', '0']
     return args + ['--', url]
 
+# Return only fixed messages, never raw downloader diagnostics containing URLs or paths.
+def diagnostic_message(stderr):
+    text = stderr.lower()
+    if any(x in text for x in ('http error 429', 'too many requests', 'rate limit')):
+        return 'The platform is rate limiting requests. Wait and try again later.'
+    if any(x in text for x in ('sign in to confirm', 'confirm you’re not a bot', "confirm you're not a bot", 'login required', 'requires authentication', 'authentication required', 'members-only', 'private video')):
+        return 'The platform requires sign-in or bot verification, or this video is private. Only public videos are supported.'
+    if any(x in text for x in ('not available in your country', 'not available in your region', 'geo restricted', 'geo-restricted', 'geographically restricted')):
+        return 'This video is unavailable in the server’s region.'
+    if any(x in text for x in ('no supported javascript runtime', 'no supported javascript runtimes', 'no supported js runtime', 'javascript runtime could not be found', 'javascript runtime was not found')):
+        return 'A supported JavaScript runtime is missing. Install Node.js 22 or newer or Deno, then restart the service.'
+    if any(x in text for x in ('js challenge', 'javascript challenge', 'challenge solving failed', 'challenge solver', 'yt-dlp-ejs', 'yt_dlp_ejs', 'ejs component', 'ejs scripts')):
+        return 'YouTube JavaScript challenge components may be missing or outdated. Reinstall yt-dlp with the default extras and a supported JavaScript runtime, then restart.'
+    if any(x in text for x in ('requested format is not available', 'requested format not available', 'no video formats found')):
+        return 'The selected quality or format is unavailable. Try another quality or update yt-dlp.'
+    if any(x in text for x in ('no module named yt_dlp', 'no module named yt-dlp', 'yt-dlp: not found')):
+        return 'The downloader is not installed. Install the project requirements and restart the service.'
+    return 'Download failed. The video may be unavailable, restricted, too large, or require an updated downloader.'
+
+# Keep at most 64 KiB in memory while continuing to drain the pipe, so an
+# unusually noisy subprocess cannot fill disk or block on a full stderr pipe.
+STDERR_LIMIT = 64 * 1024
+def run_downloader(args):
+    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE)
+    captured = bytearray()
+    deadline = time.monotonic() + TIMEOUT
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stderr, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(args, TIMEOUT)
+                for key, _ in selector.select(remaining):
+                    chunk = os.read(key.fd, 8192)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                    elif len(captured) < STDERR_LIMIT:
+                        captured.extend(chunk[:STDERR_LIMIT - len(captured)])
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(args, TIMEOUT)
+            returncode = proc.wait(timeout=remaining)
+        return returncode, captured.decode('utf-8', errors='replace')
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        proc.stderr.close()
+
 def produce(url, fmt, quality, directory):
     try:
-        result = subprocess.run(command(url, fmt, quality, directory), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                timeout=TIMEOUT, check=False)
+        returncode, stderr = run_downloader(command(url, fmt, quality, directory))
     except subprocess.TimeoutExpired:
         raise DownloadError('The download timed out.') from None
     except OSError:
         raise DownloadError('The download service is unavailable.') from None
-    if result.returncode:
-        raise DownloadError('Download failed; the video may be unavailable, restricted, too large, or require an updated downloader.')
+    if returncode:
+        raise DownloadError(diagnostic_message(stderr))
     files = [p for p in Path(directory).iterdir() if p.is_file() and not p.is_symlink() and p.suffix.lower() == '.' + fmt]
     if len(files) != 1:
         raise DownloadError('The downloader did not produce a usable file.')

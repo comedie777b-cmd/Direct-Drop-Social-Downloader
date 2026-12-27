@@ -4,10 +4,11 @@ A small Python standard-library HTTP server that serves the supplied `index.html
 
 ## Run locally
 
-Requires Python 3.9+, ffmpeg and yt-dlp. Install ffmpeg using your operating system's package manager, then:
+Requires Python 3.10+, ffmpeg, and a supported JavaScript runtime for current YouTube extraction: Node.js 22+ or Deno. Install ffmpeg and Node.js (or Deno) using your operating system’s package manager, then:
 
 ```sh
-python -m pip install -r requirements.txt
+python -m pip install --upgrade -r requirements.txt
+node --version  # if using Node.js; alternatively install Deno
 python server.py
 ```
 
@@ -23,7 +24,7 @@ The included frontend sends the selected format and video quality and uses the s
 {"url":"https://www.youtube.com/watch?v=abcdefghijk", "format":"mp4", "quality":"720"}
 ```
 
-`format` is `mp4` or `mp3`; optional `quality` is `480`, `720`, `1080`, or `best` (default). Video `best` is capped at 1080p; other video qualities are maximum heights, not guarantees, and a source without matching video formats may fail. Quality does not affect MP3, which uses the best available audio and is converted to MP3. MP4 attempts MP4 video/M4A audio first, merges where possible and recodes when necessary. Accepted individual-video URL forms (HTTP and HTTPS):
+`format` is `mp4` or `mp3`; optional `quality` is `480`, `720`, `1080`, or `best` (default). Video `best` uses a 1080 short-side cap; other values are short-side caps, not guarantees. Height-limited formats are preferred first; width-limited formats are fallbacks for portrait sources. Unknown dimensions or sources without matching formats may fail. A landscape format with height within the cap or a portrait format with width within the cap may have a longer side above the cap. Quality does not affect MP3, which uses the best available audio and is converted to MP3. MP4 attempts MP4 video/M4A audio first, merges where possible and recodes when necessary. Accepted individual-video URL forms (HTTP and HTTPS):
 
 - YouTube: `youtube.com/watch?v=ID`, `/shorts/ID`, `/live/ID`, `/embed/ID`, and `youtu.be/ID`; IDs have 11 characters. Playlist-only links are rejected.
 - TikTok: `tiktok.com/@user/video/ID` (numeric ID), `vm.tiktok.com/code`, and `vt.tiktok.com/code`.
@@ -39,9 +40,11 @@ Success is an attachment (`video/mp4` or `audio/mpeg`) with Content-Length and a
 From this directory:
 
 ```sh
-docker build -t youtube-local .
+docker build --pull --no-cache -t youtube-local .
 docker run --rm -p 127.0.0.1:8000:8000 youtube-local
 ```
+
+After changes to dependencies or Dockerfile, stop any existing container and rerun both commands above to rebuild and start the new image; restarting an old image does not update it. The image installs ffmpeg and `yt-dlp[default]` (including EJS scripts), and copies Node.js 24 into the Python image. The build checks that Node and both Python packages import; this does not verify a live download. On local installs, the server passes `--js-runtimes node` when Node is on PATH; otherwise yt-dlp can use its default Deno runtime if installed. If extraction reports missing JavaScript runtime or challenge components, install/update the runtime and reinstall requirements, then restart. A 429 means wait before retrying; authentication/bot checks and region restrictions cannot be bypassed by this service.
 
 The container explicitly binds `0.0.0.0` internally so Docker port forwarding works; the command above publishes only to the host loopback interface. Do not expose this unauthenticated service publicly or to untrusted networks. URL validation limits only the initial URL: redirects, platform pages, manifests and embedded media links may cause the downloader to contact arbitrary network addresses. DNS behavior or rebinding and browser-origin/CSRF risks also matter even for a loopback service; a malicious page or local process may attempt to reach it. Treat this as a local convenience tool, not an SSRF, CSRF, or DNS security boundary. Run it in a properly isolated environment with tightly controlled outbound networking that blocks access to internal, local, cloud metadata, and other sensitive addresses, while permitting only needed external services. A container or proxy alone is not a security guarantee. Keep yt-dlp and ffmpeg updated.
 

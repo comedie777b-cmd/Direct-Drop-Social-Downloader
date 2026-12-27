@@ -1,2 +1,2 @@
-# Runtime dependency; update when YouTube changes. ffmpeg must be installed separately.
-yt-dlp>=2025.1.15
+# EJS challenge scripts are supplied by the default extra. Node.js or Deno and ffmpeg are separate.
+yt-dlp[default]>=2025.12.8
