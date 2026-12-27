@@ -1,5 +1,8 @@
 # DirectDrop: public video downloader
 
+**YouTube handoff:** The website redirects YouTube video links to the third-party SaveFrom page supplied by the user, passing a canonical video URL in its `url` query parameter. MP3/MP4 and quality are chosen at SaveFrom, not in this app; availability, downloads, ads, regional access, and privacy are governed by that independent service and are not guaranteed. TikTok, Facebook, and Instagram continue using the existing app backend. No backend API integration with SaveFrom is claimed. The YouTube backend route still exists for direct API clients, but the website does not use it.
+
+
 A small Python standard-library HTTP server that serves the supplied `index.html` and downloads **one public YouTube, TikTok, Instagram, or Facebook video** at a time through yt-dlp and ffmpeg. Only download material you own or have permission to use. No cookies, account login, DRM circumvention, or playlist downloading are supported. Availability depends on the platform, content, region, and the installed yt-dlp version.
 
 ## Run locally
