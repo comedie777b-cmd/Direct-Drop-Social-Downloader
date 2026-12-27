@@ -1,6 +1,5 @@
 """Local-by-default server for downloading a single public supported video."""
 import json
-import math
 import os
 import re
 import selectors
@@ -35,50 +34,7 @@ class ClientError(Exception):
     pass
 
 class DownloadError(Exception):
-    def __init__(self, message, category='unknown'):
-        super().__init__(message)
-        self.category = category
-
-# A fixed, instance-local cooldown; monotonic time is unaffected by clock changes.
-COOLDOWN_SECONDS = 300
-COOLDOWNS = {}
-COOLDOWN_LOCK = threading.Lock()
-DIAGNOSTIC_LABELS = frozenset({'rate_limit', 'auth_required', 'region_unavailable',
-                               'runtime_missing', 'challenge_components',
-                               'format_unavailable', 'downloader_missing',
-                               'unknown', 'timeout'})
-
-def log_diagnostic(category):
-    # Never interpolate external input, exception text, or downloader output.
-    if os.environ.get('DIAGNOSTICS') == '1':
-        print(category if category in DIAGNOSTIC_LABELS else 'unknown', file=sys.stderr, flush=True)
-
-def platform_for_url(url):
-    host = urlsplit(url).hostname
-    if host in YOUTUBE_HOSTS:
-        return 'youtube'
-    if host in TIKTOK_HOSTS or host in TIKTOK_SHORT_HOSTS:
-        return 'tiktok'
-    if host in INSTAGRAM_HOSTS:
-        return 'instagram'
-    if host in FACEBOOK_HOSTS or host == 'fb.watch':
-        return 'facebook'
-    raise ValueError('Unrecognized platform')
-
-def cooldown_remaining(platform):
-    with COOLDOWN_LOCK:
-        now = time.monotonic()
-        end = COOLDOWNS.get(platform, 0)
-        if end <= now:
-            COOLDOWNS.pop(platform, None)
-            return 0
-        return max(1, math.ceil(end - now))
-
-def start_cooldown(platform):
-    with COOLDOWN_LOCK:
-        end = max(COOLDOWNS.get(platform, 0), time.monotonic() + COOLDOWN_SECONDS)
-        COOLDOWNS[platform] = end
-        return max(1, math.ceil(end - time.monotonic()))
+    pass
 
 def canonical_url(value):
     if not isinstance(value, str) or not value or len(value) > 2048 or any(ord(c) < 32 or ord(c) == 127 for c in value):
@@ -181,31 +137,24 @@ def command(url, fmt, quality, directory):
         args += ['-x', '--audio-format', 'mp3', '--audio-quality', '0']
     return args + ['--', url]
 
-# Classify only explicit status indications or an ERROR line describing too many
-# requests. Warnings containing generic words such as "rate limit" are not proof.
-RATE_STATUS = re.compile(r'\b(?:http(?:/\d(?:\.\d)?)?\s+(?:error|status(?:\s+code)?)|response(?:\s+(?:status|code|status\s+code))?)\s*[:=]?\s*429\b', re.I)
-TOO_MANY_ERROR = re.compile(r'^\s*ERROR\s*:(?=[^\r\n]*\btoo\s+many\s+requests\b)', re.I | re.M)
-
-def classify_diagnostic(stderr):
-    text = stderr.lower()
-    if RATE_STATUS.search(stderr) or TOO_MANY_ERROR.search(stderr):
-        return 'rate_limit', 'The platform is rate limiting requests. Wait and try again later.'
-    if any(x in text for x in ('sign in to confirm', 'confirm you’re not a bot', "confirm you're not a bot", 'login required', 'requires authentication', 'authentication required', 'members-only', 'private video')):
-        return 'auth_required', 'The platform requires sign-in or bot verification, or this video is private. Only public videos are supported.'
-    if any(x in text for x in ('not available in your country', 'not available in your region', 'geo restricted', 'geo-restricted', 'geographically restricted')):
-        return 'region_unavailable', 'This video is unavailable in the server’s region.'
-    if any(x in text for x in ('no supported javascript runtime', 'no supported javascript runtimes', 'no supported js runtime', 'javascript runtime could not be found', 'javascript runtime was not found')):
-        return 'runtime_missing', 'A supported JavaScript runtime is missing. Install Node.js 22 or newer or Deno, then restart the service.'
-    if any(x in text for x in ('js challenge', 'javascript challenge', 'challenge solving failed', 'challenge solver', 'yt-dlp-ejs', 'yt_dlp_ejs', 'ejs component', 'ejs scripts')):
-        return 'challenge_components', 'YouTube JavaScript challenge components may be missing or outdated. Reinstall yt-dlp with the default extras and a supported JavaScript runtime, then restart.'
-    if any(x in text for x in ('requested format is not available', 'requested format not available', 'no video formats found')):
-        return 'format_unavailable', 'The selected quality or format is unavailable. Try another quality or update yt-dlp.'
-    if any(x in text for x in ('no module named yt_dlp', 'no module named yt-dlp', 'yt-dlp: not found')):
-        return 'downloader_missing', 'The downloader is not installed. Install the project requirements and restart the service.'
-    return 'unknown', 'Download failed. The video may be unavailable, restricted, too large, or require an updated downloader.'
-
+# Return only fixed messages, never raw downloader diagnostics containing URLs or paths.
 def diagnostic_message(stderr):
-    return classify_diagnostic(stderr)[1]
+    text = stderr.lower()
+    if any(x in text for x in ('http error 429', 'too many requests', 'rate limit')):
+        return 'The platform is rate limiting requests. Wait and try again later.'
+    if any(x in text for x in ('sign in to confirm', 'confirm you’re not a bot', "confirm you're not a bot", 'login required', 'requires authentication', 'authentication required', 'members-only', 'private video')):
+        return 'The platform requires sign-in or bot verification, or this video is private. Only public videos are supported.'
+    if any(x in text for x in ('not available in your country', 'not available in your region', 'geo restricted', 'geo-restricted', 'geographically restricted')):
+        return 'This video is unavailable in the server’s region.'
+    if any(x in text for x in ('no supported javascript runtime', 'no supported javascript runtimes', 'no supported js runtime', 'javascript runtime could not be found', 'javascript runtime was not found')):
+        return 'A supported JavaScript runtime is missing. Install Node.js 22 or newer or Deno, then restart the service.'
+    if any(x in text for x in ('js challenge', 'javascript challenge', 'challenge solving failed', 'challenge solver', 'yt-dlp-ejs', 'yt_dlp_ejs', 'ejs component', 'ejs scripts')):
+        return 'YouTube JavaScript challenge components may be missing or outdated. Reinstall yt-dlp with the default extras and a supported JavaScript runtime, then restart.'
+    if any(x in text for x in ('requested format is not available', 'requested format not available', 'no video formats found')):
+        return 'The selected quality or format is unavailable. Try another quality or update yt-dlp.'
+    if any(x in text for x in ('no module named yt_dlp', 'no module named yt-dlp', 'yt-dlp: not found')):
+        return 'The downloader is not installed. Install the project requirements and restart the service.'
+    return 'Download failed. The video may be unavailable, restricted, too large, or require an updated downloader.'
 
 # Keep at most 64 KiB in memory while continuing to drain the pipe, so an
 # unusually noisy subprocess cannot fill disk or block on a full stderr pipe.
@@ -244,12 +193,11 @@ def produce(url, fmt, quality, directory):
     try:
         returncode, stderr = run_downloader(command(url, fmt, quality, directory))
     except subprocess.TimeoutExpired:
-        raise DownloadError('The download timed out.', 'timeout') from None
+        raise DownloadError('The download timed out.') from None
     except OSError:
         raise DownloadError('The download service is unavailable.') from None
     if returncode:
-        category, message = classify_diagnostic(stderr)
-        raise DownloadError(message, category)
+        raise DownloadError(diagnostic_message(stderr))
     files = [p for p in Path(directory).iterdir() if p.is_file() and not p.is_symlink() and p.suffix.lower() == '.' + fmt]
     if len(files) != 1:
         raise DownloadError('The downloader did not produce a usable file.')
@@ -269,14 +217,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         # Paths and URLs can contain sensitive data; do not log request lines.
         pass
-    def error_json(self, code, message, retry_after=None):
+    def error_json(self, code, message):
         body = json.dumps({'error': message}).encode()
         self.send_response(code)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
-        if retry_after is not None:
-            self.send_header('Retry-After', str(retry_after))
         self.end_headers()
         self.wfile.write(body)
     def do_GET(self):
@@ -313,33 +259,15 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.error_json(400, str(e) if isinstance(e, ClientError) else 'Invalid JSON request.')
             return
-        platform = platform_for_url(url)
-        remaining = cooldown_remaining(platform)
-        if remaining:
-            log_diagnostic('rate_limit')
-            self.error_json(429, 'The platform is rate limiting requests. Wait and try again later.', remaining)
-            return
         if not SLOTS.acquire(blocking=False):
             self.error_json(503, 'The download service is busy; try again later.')
             return
         try:
-            # Recheck after acquiring a slot: another request may have just
-            # observed a limit. Already-running requests cannot be recalled.
-            remaining = cooldown_remaining(platform)
-            if remaining:
-                log_diagnostic('rate_limit')
-                self.error_json(429, 'The platform is rate limiting requests. Wait and try again later.', remaining)
-                return
             with tempfile.TemporaryDirectory(prefix='youtube-download-') as directory:
                 try:
                     path = produce(url, fmt, quality, directory)
                 except DownloadError as e:
-                    log_diagnostic(e.category)
-                    if e.category == 'rate_limit':
-                        remaining = start_cooldown(platform)
-                        self.error_json(429, 'The platform is rate limiting requests. Wait and try again later.', remaining)
-                    else:
-                        self.error_json(502, str(e))
+                    self.error_json(502, str(e))
                     return
                 filename = safe_title(path.stem) + '.' + fmt
                 # ASCII fallback avoids unsafe Content-Disposition header values.
