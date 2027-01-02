@@ -1,2 +1,1 @@
-# ffmpeg must also be installed separately.
-yt-dlp[default]>=2025.12.8
+# No third-party Python packages are required.

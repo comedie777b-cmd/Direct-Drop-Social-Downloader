@@ -1,37 +1,29 @@
-# DirectDrop: local and Render
+# DirectDrop — SaveFrom redirect
 
-The original page is unchanged. It sends YouTube links to an independent third-party SaveFrom website, whose availability, advertising, policies and data handling are outside this project. The unchanged page also loads a third-party advertising script with this page's origin privileges; review or remove it before deployment.
+The existing DirectDrop design, platform navigation, paste and clear controls are retained. Every supported Facebook, TikTok, Instagram and YouTube link navigates in the browser to the corresponding independent SaveFrom page. YouTube continues to use the previous destination and converts accepted single-video links to a canonical YouTube watch URL. Other links preserve their query string but remove the fragment. The chosen navigation tab is visual; the entered hostname determines the destination.
+
+The link is passed as a `url` query parameter on a **best-effort basis**. SaveFrom's routes, query handling, availability, ads, policies, content support, and formats can change; prefill or successful downloads are **not verified or guaranteed**. Users may have to paste their link again on SaveFrom and choose the available format and quality there. Only submit content you own or have permission to use; never submit confidential links or credentials. No downloader API, media-processing packages, ffmpeg, or server-side URL fetching are used.
+
+## Privacy and third parties
+
+When navigating, the video URL and its query parameters are disclosed to SaveFrom in the destination URL, potentially visible to SaveFrom, its providers, browser history and relevant logs. YouTube is reduced to its video ID; other links retain their query parameters, which may contain sensitive data. The original design also loads a third-party advertising script from `accountut.com`. It executes with page privileges and can read entered links or change behavior; review or remove it before deployment. SaveFrom, hosting, advertising and source-platform terms and privacy policies apply. The app server suppresses its own access log, but proxies/hosting providers may log requests. Never assume any third party is trustworthy or that links remain private.
 
 ## Run locally
 
-Install Python 3.10+, ffmpeg, and the dependencies in `requirements.txt`, then run:
+Python 3.10+ is sufficient; no network install or dependencies are needed:
 
 ```sh
-python -m pip install -r requirements.txt
 python server.py
 ```
 
-Open `http://127.0.0.1:8000/`. Optionally set `PORT`; local mode binds only `127.0.0.1`. `HOST` must be unset or `127.0.0.1` unless explicit cloud mode is enabled. Local Host and same-origin checks remain active.
+Open http://127.0.0.1:8000/. Optionally set `PORT` (1–65535). Local mode binds only `127.0.0.1`; `HOST` must be unset or `127.0.0.1`. The server accepts only a matching local Host and same-origin Origin when present. It serves only `/` and `/index.html`; the old POST `/api/download` returns 404. Cross-site non-GET requests and mismatched origins/hosts are rejected.
 
-## Deploy on Render using Docker
+## Render Docker deployment
 
-1. Put this entire folder in a Git repository. In Render, create a **Web Service** from the repository and choose **Docker** as the runtime. Set the root directory if these files live in a subfolder. The Dockerfile installs ffmpeg and the Python requirements; Render builds it with network access.
-2. Render provides `RENDER=true`, `PORT`, and `RENDER_EXTERNAL_HOSTNAME` for a web service. These values select cloud mode, bind `0.0.0.0` to `PORT`, and identify the one permitted public hostname. If your environment does not provide the hostname, configure `PUBLIC_HOSTNAME` to the exact public DNS hostname, e.g. `my-app.onrender.com`, without `https://`, a path, or port. `PUBLIC_HOSTNAME` takes precedence. For a custom domain, configure its hostname explicitly and use only that hostname; this app allows one hostname at a time. If the hostname is missing or invalid, startup fails closed.
-3. Deploy and open the **HTTPS** URL for that exact hostname. Render terminates TLS at its proxy; this container itself speaks HTTP. Host must match the configured hostname (optionally port 443); an Origin, when present, must match the HTTPS origin, and cross-site Fetch Metadata is rejected for download requests. A normal page navigation from another site is allowed. Forwarded and X-Forwarded headers do not determine trust. Missing Origin is accepted for CLI clients and ordinary navigations, so these checks are not authentication.
-4. If you previously set `HOST=0.0.0.0`, it is valid only with `RENDER=true`; alternatively remove the `HOST` setting. To test the container outside Render, you must provide `RENDER=true`, `PUBLIC_HOSTNAME`, and `PORT`, and simulate the configured public Host/Origin. Setting cloud mode intentionally exposes the listener on all interfaces. Render's HTTPS/Host forwarding behavior is assumed; validate it after deployment.
-
-**Security warning:** this is not a hardened public service. Anyone who reaches the public URL can submit downloads: there are no accounts, authentication, per-user quotas, robust rate limiting, or abuse protection. The two process-local slots and timeout are not adequate DoS protection. Never expose it to the public without a separate authentication/access layer, request limits, resource controls, monitoring, and a threat review. The process should run isolated with no sensitive credentials or access to internal networks.
-
-**SSRF warning:** the allowed URL and path checks constrain only the initial URL. yt-dlp/ffmpeg may follow redirects, manifests, media URLs or DNS changes to arbitrary hosts, including loopback, private networks, cloud metadata and internal services. This is not a redirect-aware SSRF defense. Enforce network-level egress isolation blocking loopback, private, link-local and metadata destinations, including DNS-rebinding and IPv6 variants, or do not deploy it. The project does not provide that isolation; confirm your hosting environment supports it before deployment. ffmpeg/yt-dlp also process untrusted content. Keep dependencies patched.
-
-Only download public material you own or are permitted to use. The app implements no accounts, cookies, DRM bypass, or playlist downloads. TikTok, Instagram and Facebook individual public URLs use `POST /api/download` with JSON `{"url":"...","format":"mp4","quality":"720"}`. Formats are `mp4`/`mp3`; quality is `480`/`720`/`1080`/`best`. Known dimensions are capped, but dimensionless sources can exceed the requested resolution. Platform changes, login requirements, challenges, regions and unsupported media may cause failure. yt-dlp requires ffmpeg and may need updates.
-
-Two process-local download slots, a 300-second processing timeout and 150 MiB final output limit apply; temporary disk usage can be larger. The page buffers the result in browser memory. Cancellation may not immediately stop server processing.
+1. Put this folder in a Git repository. Create a Render **Web Service**, choose **Docker**, and set the root directory if needed. The Dockerfile uses Python's standard library only and runs as a non-root user.
+2. Render supplies `RENDER=true`, `PORT`, and normally `RENDER_EXTERNAL_HOSTNAME`. Cloud mode binds `0.0.0.0` to `PORT` and requires one exact public DNS hostname. Optionally set `PUBLIC_HOSTNAME` to the external hostname (without a scheme, port, trailing dot or path); it takes precedence. The app fails closed if the hostname is missing or malformed. For a custom domain set that hostname explicitly: one public hostname is allowed at a time.
+3. The server expects HTTPS externally, as provided by Render's TLS termination; do not expose its internal port directly. Forwarded-host headers are not trusted. The public Host must match the configured hostname, optionally with port 443, and any Origin must match `https://` plus that hostname. Top-level GET navigation from other sites is allowed; non-GET cross-site requests are rejected. Validate your reverse-proxy behavior before production.
 
 ## Offline tests
 
-Run `python -m unittest -v test_server.py`. Tests use mocked media; no real downloads or deployed Render instance are exercised.
-
-## Troubleshooting a rejected page request
-
-Opening a link from another website can send `Sec-Fetch-Site: cross-site`; the navigation fix allows this for GET while retaining the configured-host and Origin checks and rejecting cross-site download POST requests. If the error persists, verify `PUBLIC_HOSTNAME` is exactly the hostname in the address bar (without scheme or slash). A custom hostname takes precedence over the Render-provided hostname. Save and redeploy, then check the new startup log.
+Run `python -m unittest -v test_server` for server behavior. `node test_browser.js` runs real headless Chromium tests if Playwright Core is available at `/usr/lib/node_modules/playwright-core` and Chromium at `/usr/local/bin/chrome-headless-shell` (or set `PLAYWRIGHT_CORE` and `CHROMIUM_PATH`). It intercepts SaveFrom navigations and blocks all external network requests: it tests attempted URLs, not SaveFrom's response, availability, route validity or prefill behavior. Tests require no network access.
