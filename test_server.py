@@ -73,4 +73,60 @@ class APITests(unittest.TestCase):
             status, _, data = self.request('POST', '/api/download', json.dumps({'url':'https://fb.watch/abc','format':'mp4'}), {'Content-Type':'application/json'})
         self.assertEqual(status, 502); self.assertEqual(json.loads(data)['error'], 'Unavailable')
 
+class ConfigurationTests(unittest.TestCase):
+    def test_local_defaults_and_bind_safety(self):
+        self.assertEqual(server.configuration({}), ('127.0.0.1', 8000, None))
+        self.assertEqual(server.configuration({'PORT':'9000'}), ('127.0.0.1', 9000, None))
+        for env in ({'HOST':'0.0.0.0'}, {'RENDER':'false','HOST':'0.0.0.0'}, {'PORT':'65536'}, {'PORT':'-1'}):
+            with self.subTest(env=env), self.assertRaises(ValueError): server.configuration(env)
+    def test_render_config_and_missing_hostname(self):
+        self.assertEqual(server.configuration({'RENDER':'true','PORT':'10000','RENDER_EXTERNAL_HOSTNAME':'My-App.OnRender.Com'}), ('0.0.0.0',10000,'my-app.onrender.com'))
+        self.assertEqual(server.configuration({'RENDER':'true','PUBLIC_HOSTNAME':'app.example.com','RENDER_EXTERNAL_HOSTNAME':'default.onrender.com'})[2], 'app.example.com')
+        for hostname in ('', 'https://foo.onrender.com', 'foo.onrender.com:443', 'foo..com', 'foo.com.', '*.example.com', 'evil.com@foo.com', '127.0.0.1', 'x.localhost', '-foo.com', 'x.internal'):
+            with self.subTest(hostname=hostname), self.assertRaises(ValueError): server.configuration({'RENDER':'true','PUBLIC_HOSTNAME':hostname})
+        with self.assertRaises(ValueError): server.configuration({'RENDER':'true','HOST':'127.0.0.1','PUBLIC_HOSTNAME':'example.com'})
+
+class RenderAPITests(APITests):
+    @classmethod
+    def setUpClass(cls):
+        cls.http = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        cls.http.public_host = 'my-app.onrender.com'
+        cls.thread = threading.Thread(target=cls.http.serve_forever, daemon=True); cls.thread.start()
+    # Explicitly override local-mode tests inherited from the shared HTTP fixture.
+    def test_get_unchanged_html(self):
+        for host in ('my-app.onrender.com', 'MY-APP.ONRENDER.COM:443'):
+            status, _, data = self.request('GET', '/', headers={'Host':host})
+            self.assertEqual(status, 200); self.assertEqual(data, (server.ROOT / 'index.html').read_bytes())
+    def test_mocked_binary_response(self):
+        def fake(url, fmt, quality, directory):
+            p = Path(directory) / ('download.' + fmt); p.write_bytes(b'fake-media'); return p
+        with patch.object(server, 'prepare', fake):
+            status, headers, data = self.request('POST','/api/download',json.dumps({'url':'https://fb.watch/abc','format':'mp3'}), {'Host':'my-app.onrender.com','Origin':'https://my-app.onrender.com','Content-Type':'application/json','Sec-Fetch-Site':'same-origin'})
+        self.assertEqual(status, 200); self.assertEqual(data, b'fake-media'); self.assertEqual(headers['Content-Type'], 'audio/mpeg')
+    def test_errors_and_origins(self):
+        base = {'Host':'my-app.onrender.com'}
+        for headers in ({'Host':'evil.example','X-Forwarded-Host':'my-app.onrender.com'}, {'Host':'localhost'}, {'Host':'my-app.onrender.com:10000'}, {'Host':'my-app.onrender.com','Origin':'https://evil.example','X-Forwarded-Proto':'https'}, {'Host':'my-app.onrender.com','Origin':'http://my-app.onrender.com'}, {'Host':'my-app.onrender.com','Origin':'https://my-app.onrender.com.evil.example'}, {'Host':'my-app.onrender.com','Origin':'null'}, {'Host':'my-app.onrender.com','Sec-Fetch-Site':'cross-site'}):
+            with self.subTest(headers=headers): self.assertEqual(self.request('GET','/',headers=headers)[0],403)
+        self.assertEqual(self.request('GET','/',headers={**base,'Origin':'https://my-app.onrender.com:443'})[0],200)
+        self.assertEqual(self.request('POST','/api/download','{}',{'Host':'my-app.onrender.com','Origin':'https://evil.example','Content-Type':'application/json'})[0],403)
+    def test_prepare_failure(self):
+        with patch.object(server,'prepare',side_effect=RuntimeError('Unavailable')):
+            status, _, data = self.request('POST','/api/download',json.dumps({'url':'https://fb.watch/abc','format':'mp4'}),{'Host':'my-app.onrender.com','Origin':'https://my-app.onrender.com','Content-Type':'application/json'})
+        self.assertEqual(status,502); self.assertEqual(json.loads(data)['error'],'Unavailable')
+    def test_duplicate_host_and_origin_rejected(self):
+        for field, values in [('Host',['my-app.onrender.com','evil.example']), ('Origin',['https://my-app.onrender.com','https://evil.example'])]:
+            conn = http.client.HTTPConnection('127.0.0.1',self.http.server_port,timeout=5)
+            conn.putrequest('GET','/',skip_host=True)
+            if field != 'Host': conn.putheader('Host','my-app.onrender.com')
+            for value in values: conn.putheader(field,value)
+            conn.endheaders(); response=conn.getresponse(); self.assertEqual(response.status,403); response.read(); conn.close()
+
+class LocalOriginTests(APITests):
+    def test_local_same_origin(self):
+        host = f'localhost:{self.http.server_port}'
+        self.assertEqual(self.request('GET','/',headers={'Host':host,'Origin':'http://'+host})[0],200)
+        self.assertEqual(self.request('GET','/',headers={'Host':host,'Origin':'https://'+host})[0],403)
+        self.assertEqual(self.request('GET','/',headers={'Host':host,'Origin':'http://evil.example'})[0],403)
+        self.assertEqual(self.request('GET','/',headers={'Host':host,'Sec-Fetch-Site':'cross-site'})[0],403)
+
 if __name__ == '__main__': unittest.main()

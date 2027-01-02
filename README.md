@@ -1,22 +1,33 @@
-# DirectDrop local backend
+# DirectDrop: local and Render
 
-The supplied page is served unchanged. It redirects YouTube single-video requests to the page's existing third-party SaveFrom link; the Python API intentionally does not download YouTube. SaveFrom is independent, may be unavailable or show advertising, and its policies, security and data handling are outside this project. The page already includes a separate external advertising script: serving the unmodified HTML runs that script, so review it before use.
+The original page is unchanged. It sends YouTube links to an independent third-party SaveFrom website, whose availability, advertising, policies and data handling are outside this project. The unchanged page also loads a third-party advertising script with this page's origin privileges; review or remove it before deployment.
 
-## Run
+## Run locally
 
-Use Python 3.10+, install ffmpeg on your computer, then run in this directory:
+Install Python 3.10+, ffmpeg, and the dependencies in `requirements.txt`, then run:
 
 ```sh
 python -m pip install -r requirements.txt
 python server.py
 ```
 
-Open `http://127.0.0.1:8000/`; do not open the HTML as a file. Set `PORT` to change the listening port. The service listens on IPv4 loopback only. Only download public material that you own or have permission to use. No accounts, cookies, authentication, bypass of DRM, or playlist download are implemented.
+Open `http://127.0.0.1:8000/`. Optionally set `PORT`; local mode binds only `127.0.0.1`. `HOST` must be unset or `127.0.0.1` unless explicit cloud mode is enabled. Local Host and same-origin checks remain active.
 
-For TikTok, Instagram and Facebook, the page sends `POST /api/download` with JSON `{ "url": "...", "format": "mp4", "quality": "720" }` (quality: `480`, `720`, `1080`, `best`; format: `mp3` or `mp4`). Successful output is a binary attachment named `directdrop.mp4` or `directdrop.mp3`; errors are JSON. `best` caps known video dimensions at 1080, not a guarantee of resolution. Video format selection favors height, with width fallback for portrait; dimensionless sources may be larger than the requested cap. The quality setting does not apply to MP3.
+## Deploy on Render using Docker
 
-The server accepts explicit recognized platform hosts and common individual post paths (TikTok user/video and vm/vt short links; Instagram p/reel/reels/tv; Facebook watch, reel, share/v, share/r, user/videos and fb.watch). Query strings and fragments are stripped except Facebook watch's video ID. Other URLs are rejected. Extraction and formats depend on yt-dlp and platform changes; private posts, login requirements, challenges, region restrictions, unavailable formats, and unsupported URL forms can fail. Keep yt-dlp and ffmpeg current. No real platform download was tested in the build environment.
+1. Put this entire folder in a Git repository. In Render, create a **Web Service** from the repository and choose **Docker** as the runtime. Set the root directory if these files live in a subfolder. The Dockerfile installs ffmpeg and the Python requirements; Render builds it with network access.
+2. Render provides `RENDER=true`, `PORT`, and `RENDER_EXTERNAL_HOSTNAME` for a web service. These values select cloud mode, bind `0.0.0.0` to `PORT`, and identify the one permitted public hostname. If your environment does not provide the hostname, configure `PUBLIC_HOSTNAME` to the exact public DNS hostname, e.g. `my-app.onrender.com`, without `https://`, a path, or port. `PUBLIC_HOSTNAME` takes precedence. For a custom domain, configure its hostname explicitly and use only that hostname; this app allows one hostname at a time. If the hostname is missing or invalid, startup fails closed.
+3. Deploy and open the **HTTPS** URL for that exact hostname. Render terminates TLS at its proxy; this container itself speaks HTTP. Host must match the configured hostname (optionally port 443); an Origin, when present, must match the HTTPS origin, and cross-site Fetch Metadata is rejected. Forwarded and X-Forwarded headers do not determine trust. Missing Origin is accepted for CLI clients and ordinary navigations, so these checks are not authentication.
+4. If you previously set `HOST=0.0.0.0`, it is valid only with `RENDER=true`; alternatively remove the `HOST` setting. To test the container outside Render, you must provide `RENDER=true`, `PUBLIC_HOSTNAME`, and `PORT`, and simulate the configured public Host/Origin. Setting cloud mode intentionally exposes the listener on all interfaces. Render's HTTPS/Host forwarding behavior is assumed; validate it after deployment.
 
-Requests use at most two download slots, a 300-second processing timeout and 150 MiB output limit. Temporary disk usage may be higher, especially when media size is initially unknown. The page buffers the resulting file in browser memory. Browser cancellation does not necessarily stop server processing immediately. Local HTTP, Host, Origin, and Fetch Metadata checks reduce accidental cross-site requests but are not a complete security boundary; local processes are trusted. **Input validation only constrains the initial URL.** Platform redirects, manifests and media hosts can cause yt-dlp/ffmpeg to access arbitrary URLs including internal services or metadata endpoints. DNS rebinding remains possible. Run only in an isolated environment with egress rules blocking private, loopback, link-local and metadata addresses; do not expose the service publicly. No network sandbox or universal SSRF protection is implemented. The unchanged page's third-party script also executes with this page's origin privileges.
+**Security warning:** this is not a hardened public service. Anyone who reaches the public URL can submit downloads: there are no accounts, authentication, per-user quotas, robust rate limiting, or abuse protection. The two process-local slots and timeout are not adequate DoS protection. Never expose it to the public without a separate authentication/access layer, request limits, resource controls, monitoring, and a threat review. The process should run isolated with no sensitive credentials or access to internal networks.
 
-Offline checks: `python -m unittest -v test_server.py`. These use mocks rather than platform downloads.
+**SSRF warning:** the allowed URL and path checks constrain only the initial URL. yt-dlp/ffmpeg may follow redirects, manifests, media URLs or DNS changes to arbitrary hosts, including loopback, private networks, cloud metadata and internal services. This is not a redirect-aware SSRF defense. Enforce network-level egress isolation blocking loopback, private, link-local and metadata destinations, including DNS-rebinding and IPv6 variants, or do not deploy it. The project does not provide that isolation; confirm your hosting environment supports it before deployment. ffmpeg/yt-dlp also process untrusted content. Keep dependencies patched.
+
+Only download public material you own or are permitted to use. The app implements no accounts, cookies, DRM bypass, or playlist downloads. TikTok, Instagram and Facebook individual public URLs use `POST /api/download` with JSON `{"url":"...","format":"mp4","quality":"720"}`. Formats are `mp4`/`mp3`; quality is `480`/`720`/`1080`/`best`. Known dimensions are capped, but dimensionless sources can exceed the requested resolution. Platform changes, login requirements, challenges, regions and unsupported media may cause failure. yt-dlp requires ffmpeg and may need updates.
+
+Two process-local download slots, a 300-second processing timeout and 150 MiB final output limit apply; temporary disk usage can be larger. The page buffers the result in browser memory. Cancellation may not immediately stop server processing.
+
+## Offline tests
+
+Run `python -m unittest -v test_server.py`. Tests use mocked media; no real downloads or deployed Render instance are exercised.
