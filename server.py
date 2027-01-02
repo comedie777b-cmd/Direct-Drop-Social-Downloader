@@ -153,7 +153,10 @@ class Handler(BaseHTTPRequestHandler):
                 equivalent = {'https://' + public_host, 'https://' + public_host + ':443'}
             if origin not in equivalent:
                 return False
-        if sites and sites[0].lower() not in ('', 'same-origin', 'none'):
+        # A normal top-level navigation from another site is cross-site. The
+        # read-only page may be opened from links; state-changing requests must
+        # still be same-origin (or a local/non-browser client without metadata).
+        if self.command != 'GET' and sites and sites[0].lower() not in ('', 'same-origin', 'none'):
             return False
         return True
 

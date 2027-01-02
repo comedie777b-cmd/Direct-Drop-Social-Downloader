@@ -105,9 +105,11 @@ class RenderAPITests(APITests):
         self.assertEqual(status, 200); self.assertEqual(data, b'fake-media'); self.assertEqual(headers['Content-Type'], 'audio/mpeg')
     def test_errors_and_origins(self):
         base = {'Host':'my-app.onrender.com'}
-        for headers in ({'Host':'evil.example','X-Forwarded-Host':'my-app.onrender.com'}, {'Host':'localhost'}, {'Host':'my-app.onrender.com:10000'}, {'Host':'my-app.onrender.com','Origin':'https://evil.example','X-Forwarded-Proto':'https'}, {'Host':'my-app.onrender.com','Origin':'http://my-app.onrender.com'}, {'Host':'my-app.onrender.com','Origin':'https://my-app.onrender.com.evil.example'}, {'Host':'my-app.onrender.com','Origin':'null'}, {'Host':'my-app.onrender.com','Sec-Fetch-Site':'cross-site'}):
+        for headers in ({'Host':'evil.example','X-Forwarded-Host':'my-app.onrender.com'}, {'Host':'localhost'}, {'Host':'my-app.onrender.com:10000'}, {'Host':'my-app.onrender.com','Origin':'https://evil.example','X-Forwarded-Proto':'https'}, {'Host':'my-app.onrender.com','Origin':'http://my-app.onrender.com'}, {'Host':'my-app.onrender.com','Origin':'https://my-app.onrender.com.evil.example'}, {'Host':'my-app.onrender.com','Origin':'null'}):
             with self.subTest(headers=headers): self.assertEqual(self.request('GET','/',headers=headers)[0],403)
         self.assertEqual(self.request('GET','/',headers={**base,'Origin':'https://my-app.onrender.com:443'})[0],200)
+        self.assertEqual(self.request('GET','/',headers={'Host':'my-app.onrender.com','Sec-Fetch-Site':'cross-site'})[0],200)
+        self.assertEqual(self.request('POST','/api/download','{}',{'Host':'my-app.onrender.com','Sec-Fetch-Site':'cross-site','Content-Type':'application/json'})[0],403)
         self.assertEqual(self.request('POST','/api/download','{}',{'Host':'my-app.onrender.com','Origin':'https://evil.example','Content-Type':'application/json'})[0],403)
     def test_prepare_failure(self):
         with patch.object(server,'prepare',side_effect=RuntimeError('Unavailable')):
@@ -127,6 +129,7 @@ class LocalOriginTests(APITests):
         self.assertEqual(self.request('GET','/',headers={'Host':host,'Origin':'http://'+host})[0],200)
         self.assertEqual(self.request('GET','/',headers={'Host':host,'Origin':'https://'+host})[0],403)
         self.assertEqual(self.request('GET','/',headers={'Host':host,'Origin':'http://evil.example'})[0],403)
-        self.assertEqual(self.request('GET','/',headers={'Host':host,'Sec-Fetch-Site':'cross-site'})[0],403)
+        self.assertEqual(self.request('GET','/',headers={'Host':host,'Sec-Fetch-Site':'cross-site'})[0],200)
+        self.assertEqual(self.request('POST','/api/download','{}',headers={'Host':host,'Sec-Fetch-Site':'cross-site','Content-Type':'application/json'})[0],403)
 
 if __name__ == '__main__': unittest.main()
